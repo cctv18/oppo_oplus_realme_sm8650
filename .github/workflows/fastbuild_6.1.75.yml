@@ -855,6 +855,14 @@ jobs:
             [ -f "$f" ] && grep -nE 'disable_seccomp|seccomp filter preserved' "$f" | head
           done
 
+      - name: 兼容 6.1 kallsyms 参数
+        if: inputs.ksu_type == 'sukisu'
+        run: |
+          cd kernel_workspace
+          f=common/arch/arm64/configs/gki_defconfig
+          sed -i '/^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=/d' "$f"
+          echo '# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set' >> "$f"
+
       - name: 构建内核
         run: |
           WORKDIR="$(pwd)"
