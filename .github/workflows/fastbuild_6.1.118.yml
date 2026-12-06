@@ -263,7 +263,7 @@ jobs:
             sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := $NOVA_VER|" kernel/Makefile
             sed -i 's|^VERSION_TAG     := .*|VERSION_TAG     := 3.0.0|' kernel/Makefile
             # 内核完整版本标识改成 xiaoman
-            sed -i 's|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := xiaoman|' kernel/Makefile
+            sed -i 's|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := $(if $(call git_short_sha),v$(VERSION_TAG)-$(call git_short_sha)@xiaoman,v$(VERSION_TAG)-$(REPO_NAME)-unknown@xiaoman)|' kernel/Makefile
             KSU_VERSION=$NOVA_VER
             # 存储版本号到 GitHub 环境变量
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
