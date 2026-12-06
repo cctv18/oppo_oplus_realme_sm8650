@@ -115,8 +115,11 @@ if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   echo ">>> 拉取 SukiSU Nova(杂鱼) 内置分支并设置版本..."
   curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/refs/heads/builtin/kernel/setup.sh" | bash -s builtin
   cd ./KernelSU
-  # 固定为杂鱼当前管理器 manager-ci 35138 的版本号
-  sed -i 's|^KSU_VERSION     := .*|KSU_VERSION     := 35138|' kernel/Makefile
+  # 与杂鱼最新管理器同步版本号
+  NOVA_VER=$(curl -sL "https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases/tags/manager-ci" | grep -o 'Manager CI ([0-9]*)' | grep -o '[0-9]\+' | head -n1)
+  NOVA_VER=${NOVA_VER:-35138}
+  echo "与管理器同步的版本号: $NOVA_VER"
+  sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := $NOVA_VER|" kernel/Makefile
   sed -i 's|^VERSION_TAG     := .*|VERSION_TAG     := 3.0.0|' kernel/Makefile
   cd "$WORKDIR/kernel_workspace"
 elif [[ "$KSU_BRANCH" == "r" || "$KSU_BRANCH" == "R" ]]; then
