@@ -5,7 +5,9 @@ env:
   ANDROID_VERSION: 'android14'
   KERNEL_VERSION: '6.1'
   SUB_VERSION: '118'
-  KERNEL_NAME: 'android14-11-o-gca13bffobf09'
+  KERNEL_NAME: 'android14-11-o-gde312cf5bc85'
+  # 原厂内核编译时间（伪装用，留空则使用本次编译时间）
+  KERNEL_BUILD_TIME: 'Wed Aug 20 07:17:20 UTC 2025'
   CCACHE_KEY: ccache-ecsv4-6.1.118
 
 on:
@@ -592,6 +594,11 @@ jobs:
           echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
           
           cd kernel_workspace/common
+          if [ -n "${{ env.KERNEL_BUILD_TIME }}" ]; then
+            export KBUILD_BUILD_TIMESTAMP="${{ env.KERNEL_BUILD_TIME }}"
+            export KBUILD_BUILD_VERSION=1
+            echo "内核版本时间伪装为原厂: $KBUILD_BUILD_TIMESTAMP"
+          fi
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfakestat.so
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfaketimeMT.so
           chmod 777 ./*.so
