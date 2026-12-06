@@ -265,6 +265,9 @@ jobs:
             # 内核完整版本标识改成 xiaoman
             sed -i 's|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := $(if $(call git_short_sha),v$(VERSION_TAG)-$(call git_short_sha)@xiaoman,v$(VERSION_TAG)-$(REPO_NAME)-unknown@xiaoman)|' kernel/Makefile
             KSU_VERSION=$NOVA_VER
+            # 修复安全模式误判：音量键检测器未注销，日常按音量键会被累计成安全模式
+            wget -q https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/ksu_safemode_latch.py -O /tmp/ksu_safemode_latch.py
+            python3 /tmp/ksu_safemode_latch.py kernel/runtime/ksud.c || true
             # 存储版本号到 GitHub 环境变量
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
