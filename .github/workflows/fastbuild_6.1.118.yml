@@ -388,6 +388,8 @@ jobs:
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # 隐藏 /proc/config.gz：否则检测器能直接读到 CONFIG_KSU=y / CONFIG_KSU_SUSFS=y
+          echo "CONFIG_IKCONFIG_PROC=n" >> ./common/arch/arm64/configs/gki_defconfig
           # SukiSU Nova 内置 KPM（与 KPN 二选一，选了 sukisu 就不再打 KPatch-Next）
           if [[ "${{ github.event.inputs.ksu_type }}" == "sukisu" ]]; then
             echo "CONFIG_KPM=y" >> ./common/arch/arm64/configs/gki_defconfig
