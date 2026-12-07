@@ -5,9 +5,9 @@ env:
   ANDROID_VERSION: 'android14'
   KERNEL_VERSION: '6.1'
   SUB_VERSION: '141'
-  KERNEL_NAME: 'android14-11-o-gca13bffobf09'
+  KERNEL_NAME: 'android14-11-o-g6ed3e67335d5'
   # 原厂内核编译时间（伪装用，留空则使用本次编译时间）
-  KERNEL_BUILD_TIME: ''
+  KERNEL_BUILD_TIME: 'Mon Aug 10 17:46:19 UTC 2026'
   CCACHE_KEY: ccache-ecsv4-6.1.141
 
 on:
