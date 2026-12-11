@@ -5,14 +5,16 @@ env:
   ANDROID_VERSION: 'android14'
   KERNEL_VERSION: '6.1'
   SUB_VERSION: '118'
-  KERNEL_NAME: 'android14-11-o-gca13bffobf09'
+  KERNEL_NAME: 'android14-11-o-gde312cf5bc85'
+  # 原厂内核编译时间（伪装用，留空则使用本次编译时间）
+  KERNEL_BUILD_TIME: 'Wed Aug 20 07:17:20 UTC 2025'
   CCACHE_KEY: ccache-ecsv4-6.1.118
 
 on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: 'KernelSU分支(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/无内置KSU,默认BakaSU)'
+        description: 'KernelSU分支(BakaSU/SukiSU Nova(杂鱼)/KernelSU Next/KSU(原版)/无内置KSU,默认BakaSU)'
         required: true
         type: choice
         default: 'bakasu'
@@ -21,7 +23,16 @@ on:
           - 'sukisu'
           - 'ksunext'
           - 'ksu'
+          - 'finasu'
           - 'none'
+      ksu_channel:
+        description: '管理器通道（正式=上游最新 Release 版；测试=上游最新提交）'
+        required: true
+        type: choice
+        default: '正式'
+        options:
+          - '正式'
+          - '测试'
       susfs_enable:
         description: '是否开启susfs(用于增强隐藏环境挂载功能; 可能轻微增加耗电，上游更新导致不稳定时或不需要可关闭)'
         required: true
@@ -106,6 +117,22 @@ jobs:
       actions: write
       contents: read
     steps:
+      - name: 生成构建总结
+        run: |
+          flag() { if [[ "$1" == "true" ]]; then echo "✅ 启用"; else echo "➖ 关闭"; fi; }
+          SUFFIX_ROW="${{ github.event.inputs.kernel_suffix }}"
+          [ -n "$SUFFIX_ROW" ] || SUFFIX_ROW="默认"
+          {
+            echo "## 构建总结"
+            echo ""
+            echo "**${{ github.event.inputs.ksu_type }}** · 通道 \`${{ github.event.inputs.ksu_channel }}\`"
+            echo ""
+            echo "| 功能 | 选择 |"
+            echo "|:---|:---|"
+          echo "| 管理器 | ${{ github.event.inputs.ksu_type }} |"
+          echo "| 管理器通道 | ${{ github.event.inputs.ksu_channel }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 安装环境依赖+初始化源码仓库及llvm-Clang20工具链
         run: |
           rm -rf kernel_workspace
@@ -247,46 +274,141 @@ jobs:
 
       - name: 添加KernelSU
         id: ksu_version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 进入内核工作目录
           cd kernel_workspace
-          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" || ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
-            echo "正在配置BakaSU（由于SukiSU长期未维护无法正常编译，且BakaSU兼容sukisu管理器，故SukiSU源码仓库已重定向为bakasu）..."
-            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
-            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
-            cd ./KernelSU
-            # 生成自定义版本号（基于提交计数）, 失败时使用 114514
-            KSU_VERSION=$(expr $(git rev-list --count main) + 30700 2>/dev/null || echo 114514)
-            # 存储版本号到 GitHub 环境变量
+          KSU_TYPE="${{ github.event.inputs.ksu_type }}"
+          KSU_CHANNEL="${{ github.event.inputs.ksu_channel }}"
+          echo "管理器：$KSU_TYPE / 通道：$KSU_CHANNEL"
+
+          # 取上游最新 Release 标签（优先稳定版，跳过 -rc/-alpha/-beta 等预发布）
+          latest_release_tag() {
+            local tags stable
+            tags=$(git ls-remote --tags --refs "$1" 2>/dev/null | awk -F/ '{print $NF}' \
+              | grep -E '^v?[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$' || true)
+            [[ -n "$tags" ]] || return 0
+            stable=$(printf '%s\n' "$tags" | grep -Eiv -- '-(rc|alpha|beta|pre|dev)[0-9.]*$' || true)
+            printf '%s\n' "${stable:-$tags}" | sort -V | tail -n1
+          }
+
+          # 「正式」通道检出上游最新 Release；失败或没有标签时回退到最新提交，不中断构建
+          pin_to_release() {
+            local dir="$1" url="$2" tag
+            if [[ "$KSU_CHANNEL" != "正式" ]]; then
+              echo "「测试」通道：跟随上游最新提交"
+              return 0
+            fi
+            tag=$(latest_release_tag "$url")
+            if [[ -z "$tag" ]]; then
+              echo "::warning title=未找到正式版::${url} 没有可用版本标签，回退到上游最新提交"
+              return 0
+            fi
+            echo "「正式」通道：检出 ${tag}"
+            if ! git -C "$dir" fetch --depth=1 origin "refs/tags/${tag}:refs/tags/${tag}" \
+               || ! git -C "$dir" checkout -f "refs/tags/${tag}"; then
+              echo "::warning title=切换正式版失败::${tag} 切换失败，回退到上游最新提交"
+            fi
+          }
+
+          # 管理器 versionCode 与上游提交数同源：30000 + 提交数
+          ksu_version_30000() {
+            echo $((30000 + $(git -C "$1" rev-list --count HEAD)))
+          }
+
+          if [[ "$KSU_TYPE" == "sukisu" ]]; then
+            echo "正在配置 SukiSU Nova..."
+            curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/refs/heads/builtin/kernel/setup.sh" | bash -s builtin
+            pin_to_release KernelSU https://github.com/SukiSU-Nova/SukiSU-Nova.git
+            if [[ "$KSU_CHANNEL" == "正式" ]]; then
+              KSU_VERSION=$(ksu_version_30000 KernelSU)
+            else
+              # 测试通道对齐杂鱼最新管理器版本号
+              NOVA_VER=$(curl -sL "https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases/tags/manager-ci" | grep -o 'Manager CI ([0-9]*)' | grep -o '[0-9]\+' | head -n1 || true)
+              KSU_VERSION=${NOVA_VER:-35138}
+            fi
+            echo "内核侧版本号: $KSU_VERSION"
+            sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := $KSU_VERSION|" KernelSU/kernel/Makefile
+            sed -i 's|^VERSION_TAG     := .*|VERSION_TAG     := 3.0.0|' KernelSU/kernel/Makefile
+            # 内核完整版本标识改成 xiaoman
+            sed -i 's|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := $(if $(call git_short_sha),v$(VERSION_TAG)-$(call git_short_sha)@xiaoman,v$(VERSION_TAG)-$(REPO_NAME)-unknown@xiaoman)|' KernelSU/kernel/Makefile
+            # 修复安全模式误判：音量键检测器未注销
+            wget -q https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/ksu_safemode_latch.py -O /tmp/ksu_safemode_latch.py
+            python3 /tmp/ksu_safemode_latch.py KernelSU/kernel/runtime/ksud.c || true
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
+          elif [[ "$KSU_TYPE" == "bakasu" ]]; then
+
+            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+            pin_to_release KernelSU https://github.com/Baka-SU/BakaSU.git
+            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
+            # 生成自定义版本号（基于提交计数）, 失败时使用 114514
+            KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD) + 30700 2>/dev/null || echo 114514)
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
+          elif [[ "$KSU_TYPE" == "ksunext" ]]; then
             echo "正在配置KernelSU Next..."
             curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
-            cd KernelSU-Next
-            rm -rf .git
-            KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/pershoot/KernelSU-Next/commits?sha=dev&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') "+" 30000)
+            pin_to_release KernelSU-Next https://github.com/pershoot/KernelSU-Next.git
+            KSU_VERSION=$(ksu_version_30000 KernelSU-Next)
+            KSU_GIT_TAG=$(git -C KernelSU-Next describe --tags --abbrev=0 2>/dev/null || true)
+            [[ -n "$KSU_GIT_TAG" ]] || KSU_GIT_TAG=$(curl -sL "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/tags" | grep -o '"name": *"[^"]*"' | head -n 1 | sed 's/"name": "//;s/"//')
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
-            sed -i "s/KSU_VERSION_FALLBACK := 1/KSU_VERSION_FALLBACK := $KSU_VERSION/g" kernel/Kbuild
-            KSU_GIT_TAG=$(curl -sL "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/tags" | grep -o '"name": *"[^"]*"' | head -n 1 | sed 's/"name": "//;s/"//')
-            sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := $KSU_GIT_TAG/g" kernel/Kbuild
-            #为KernelSU Next添加WildKSU管理器支持
-            cd ../common/drivers/kernelsu
+            rm -rf KernelSU-Next/.git
+            sed -i "s/KSU_VERSION_FALLBACK := 1/KSU_VERSION_FALLBACK := $KSU_VERSION/g" KernelSU-Next/kernel/Kbuild
+            sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := $KSU_GIT_TAG/g" KernelSU-Next/kernel/Kbuild
+            # 为 KernelSU Next 添加 WildKSU 管理器支持
+            cd ./common/drivers/kernelsu
             wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/apk_sign.patch
             patch -p2 -N -F 3 < apk_sign.patch || true
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
+            cd -
+          elif [[ "$KSU_TYPE" == "ksu" ]]; then
             echo "正在配置原版 KernelSU (tiann/KernelSU)..."
             curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
-            cd ./KernelSU
-            KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/tiann/KernelSU/commits?sha=main&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') "+" 30000)
+            pin_to_release KernelSU https://github.com/tiann/KernelSU.git
+            KSU_VERSION=$(ksu_version_30000 KernelSU)
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
-            sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild
+            sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" KernelSU/kernel/Kbuild
+          elif [[ "$KSU_TYPE" == "finasu" ]]; then
+            echo "正在配置 FinaSU..."
+            rm -rf ./KernelSU ./FinaSU
+            git clone https://github.com/LyraVoid/FinaSU.git ./FinaSU
+            if [[ "$KSU_CHANNEL" == "正式" ]]; then
+              FINASU_TAG=$(latest_release_tag https://github.com/LyraVoid/FinaSU.git)
+              if [[ -n "$FINASU_TAG" ]]; then
+                echo "「正式」通道：检出 $FINASU_TAG"
+                git -C ./FinaSU fetch origin "refs/tags/${FINASU_TAG}:refs/tags/${FINASU_TAG}"
+                git -C ./FinaSU checkout -f "refs/tags/${FINASU_TAG}"
+              fi
+            else
+              echo "「测试」通道：跟随 dev 最新提交"
+              git -C ./FinaSU fetch origin dev
+              git -C ./FinaSU checkout -f origin/dev
+            fi
+            git -C ./FinaSU log --oneline -1
+            # 把 FinaSU 的 kernel/ 链接进 common/drivers/kernelsu
+            sh ./FinaSU/kernel/setup.sh --dir "$(pwd)/FinaSU"
+            KSU_VERSION=$(ksu_version_30000 ./FinaSU)
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
+            # FinaSU 内核按 size+hash 校验管理器签名，取官方最新 Release APK 的签名
+            CERT_TMP=$(mktemp -d)
+            CERT_INFO=""
+            if gh release download --repo LyraVoid/FinaSU --pattern '*.apk' --dir "$CERT_TMP" 2>/dev/null; then
+              CERT_INFO=$(python3 "${{ github.workspace }}/.github/scripts/finasu_cert.py" "$CERT_TMP"/*.apk | head -n1 || true)
+            fi
+            if [[ -n "$CERT_INFO" ]]; then
+              echo "FINASU_CERT_SIZE=${CERT_INFO%% *}" >> $GITHUB_ENV
+              echo "FINASU_CERT_HASH=${CERT_INFO##* }" >> $GITHUB_ENV
+              echo "管理器签名：$CERT_INFO"
+            else
+              echo "::warning title=未取到管理器签名::沿用 FinaSU 内核默认签名槽，官方管理器可能显示未安装"
+            fi
           else
             echo "已选择无内置KernelSU模式，跳过KernelSU配置..."
           fi
-
       - name: 应用 KernelSU & SUSFS 补丁
         if: inputs.susfs_enable
         run: |
@@ -301,6 +423,9 @@ jobs:
             cd ./common
             patch -p1 -F 3 < 50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
             patch -p1 -N -F 3 < 69_hide_stuff.patch || true
+            # 修复 SUSFS SELinux avd.seqno 侧信道（策略 generation 泄露）
+            wget -q https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/susfs_av_seqno.py -O susfs_av_seqno.py
+            python3 susfs_av_seqno.py || true
             cd ..
           else
             echo "已选择无内置KernelSU模式，跳过susfs配置..."
@@ -344,26 +469,39 @@ jobs:
         if: inputs.susfs_enable
         run: |
           cd kernel_workspace
-          echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_PATH=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
-          
+          DEF=./common/arch/arm64/configs/gki_defconfig
+          write_cfg() { if grep -q "^$1=" "$DEF"; then sed -i "s|^$1=.*|$1=$2|" "$DEF"; else echo "$1=$2" >> "$DEF"; fi; }
+          write_cfg CONFIG_KSU_SUSFS y
+          write_cfg CONFIG_KSU_SUSFS_SUS_PATH y
+          write_cfg CONFIG_KSU_SUSFS_SUS_MOUNT y
+          write_cfg CONFIG_KSU_SUSFS_SUS_KSTAT y
+          write_cfg CONFIG_KSU_SUSFS_SPOOF_UNAME y
+          write_cfg CONFIG_KSU_SUSFS_ENABLE_LOG y
+          write_cfg CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS y
+          write_cfg CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
+          write_cfg CONFIG_KSU_SUSFS_OPEN_REDIRECT y
+          write_cfg CONFIG_KSU_SUSFS_SUS_MAP y
+          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
+            # FinaSU 走 SUSFS Inline 后端（直连 ksu_handle_*），魔法挂载/自动 umount 已内置
+            write_cfg CONFIG_KSU_HOOK_SUSFS_INLINE y
+          else
+            write_cfg CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT y
+            write_cfg CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT y
+            write_cfg CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT y
+            write_cfg CONFIG_KSU_SUSFS_TRY_UMOUNT y
+            write_cfg CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT y
+          fi
+
       - name: 添加 KSU & 其他配置项
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # 隐藏 /proc/config.gz：否则检测器能直接读到 CONFIG_KSU=y / CONFIG_KSU_SUSFS=y
+          echo "CONFIG_IKCONFIG_PROC=n" >> ./common/arch/arm64/configs/gki_defconfig
+          # SukiSU Nova 内置 KPM（与 KPN 二选一，选了 sukisu 就不再打 KPatch-Next）
+          if [[ "${{ github.event.inputs.ksu_type }}" == "sukisu" ]]; then
+            echo "CONFIG_KPM=y" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
           if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
             echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
           fi
@@ -382,7 +520,15 @@ jobs:
           #禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
           #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
-          echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
+            # FinaSU 的 preinit 需要 usr/include；KALLSYMS_ALL 供 SUSFS 解析符号
+            echo "CONFIG_HEADERS_INSTALL=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_KALLSYMS_ALL=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_KPROBES=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_EXT4_FS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          else
+            echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
           # 应用 CVE_2026_43499 修复补丁
           cd common
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.1.patch
@@ -578,6 +724,11 @@ jobs:
           echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
           
           cd kernel_workspace/common
+          if [ -n "${{ env.KERNEL_BUILD_TIME }}" ]; then
+            export KBUILD_BUILD_TIMESTAMP="${{ env.KERNEL_BUILD_TIME }}"
+            export KBUILD_BUILD_VERSION=1
+            echo "内核版本时间伪装为原厂: $KBUILD_BUILD_TIMESTAMP"
+          fi
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfakestat.so
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfaketimeMT.so
           chmod 777 ./*.so
@@ -625,7 +776,16 @@ jobs:
           sudo rm -rf /opt/ghc &
           sudo rm -rf /opt/hostedtoolcache/CodeQL &
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig &&
-          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+          # SukiSU Nova 的 preinit 需要 objtree 下的 uapi 头文件，否则驱动会关闭 preinit 而导致 SUSFS 补丁引用符号缺失
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out headers_install &&
+          EXTRA_MAKE_FLAGS=""
+          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
+            EXTRA_MAKE_FLAGS="KSU_REQUIRE_PREINIT=1"
+            if [[ -n "${FINASU_CERT_SIZE:-}" && -n "${FINASU_CERT_HASH:-}" ]]; then
+              EXTRA_MAKE_FLAGS="$EXTRA_MAKE_FLAGS KSU_EXPECTED_SIZE=${FINASU_CERT_SIZE} KSU_EXPECTED_HASH=${FINASU_CERT_HASH}"
+            fi
+          fi
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error $EXTRA_MAKE_FLAGS Image
           
           # 编译后时间劫持二次校验
           echo "--- 编译后环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
@@ -645,7 +805,7 @@ jobs:
           key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
          
       - name: 应用KPM并修补内核
-        if: inputs.kpm_enable
+        if: inputs.kpm_enable && inputs.ksu_type != 'sukisu'
         run: |
           echo "正在应用KP-N并修补内核..."
           cd kernel_workspace/common/out/arch/arm64/boot
@@ -668,58 +828,114 @@ jobs:
             echo "未找到内核镜像文件，构建可能出错"
             exit 1
           fi
-          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
-            KSU_TYPENAME="SukiSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
-            KSU_TYPENAME="BakaSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
-            KSU_TYPENAME="KSUNext"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
-            KSU_TYPENAME="KSU"
+          case "${{ github.event.inputs.ksu_type }}" in
+            sukisu)  KSU_TYPENAME="SukiSU-Nova" ;;
+            bakasu)  KSU_TYPENAME="BakaSU" ;;
+            ksunext) KSU_TYPENAME="KernelSU-Next" ;;
+            ksu)     KSU_TYPENAME="KernelSU" ;;
+            finasu)  KSU_TYPENAME="FinaSU" ;;
+            *)       KSU_TYPENAME="none" ;;
+          esac
+          # 内核后缀清洗：历史上后缀末尾多一个空格会让 ".zip" 被当成命令（line 28: .zip: command not found）
+          SUFFIX=$(printf '%s' "${{ github.event.inputs.kernel_suffix }}" | tr -d '[:space:]' | sed 's/^[-._]*//' | tr -cd 'A-Za-z0-9._+-')
+          if [[ -z "$SUFFIX" ]]; then
+            FULL_VERSION="${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-${{ env.KERNEL_NAME }}"
           else
-            KSU_TYPENAME="none"
+            FULL_VERSION="${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-$SUFFIX"
           fi
+          KSUVER_NAME="${KSUVER:-none}"
+          AK3_NAME="${KSU_TYPENAME}-${KSUVER_NAME}-${FULL_VERSION}-AnyKernel3.zip"
           if [[ ${{ github.event.inputs.lz4kd_enable }} == 'true' ]]; then
             wget https://raw.githubusercontent.com/$GITHUB_REPOSITORY/refs/heads/$GITHUB_REF_NAME/zram.zip
           fi
           if [[ ${{ github.event.inputs.kpm_enable }} == 'true' ]]; then
             wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
           fi
-          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
-            AK3_NAME=AnyKernel3_${KSU_TYPENAME}_${{ env.KSUVER }}_${{ env.KERNEL_VERSION }}_${{ github.event.inputs.kernel_suffix }}.zip
-          else
-            AK3_NAME=AnyKernel3_${KSU_TYPENAME}_${{ env.KSUVER }}_${{ env.KERNEL_VERSION }}_${{ env.KERNEL_NAME }}.zip
-          fi
-          zip -r ../$AK3_NAME ./*
-          echo "ak3name=$AK3_NAME" >> $GITHUB_OUTPUT
-          
-          #为AK3添加注释（调试信息）
-          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
-            FULL_VERSION=${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-${{ github.event.inputs.kernel_suffix }}
-          else
-            FULL_VERSION=${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-${{ env.KERNEL_NAME }}
-          fi
+          zip -r "../${AK3_NAME}" ./*
+          echo "ak3name=${AK3_NAME}" >> $GITHUB_OUTPUT
+          # 为 AK3 添加注释（调试信息）
           TIME_NOW="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
-          echo "Author: $GITHUB_ACTOR" > ./ak3.log
-          echo "Repo: $GITHUB_REPOSITORY" >> ./ak3.log
-          echo "Branch: $GITHUB_REF_NAME" >> ./ak3.log
-          echo "Run ID: $GITHUB_RUN_ID" >> ./ak3.log
-          echo "Commit: $GITHUB_SHA" >> ./ak3.log
-          echo "Time: $TIME_NOW" >> ./ak3.log
-          echo "Kernel Ver: $FULL_VERSION" >> ./ak3.log
-          echo "KSU Branch: ${KSU_TYPENAME}" >> ./ak3.log
-          echo "KSU Ver: ${KSUVER}" >> ./ak3.log
-          echo "susfs: ${{ github.event.inputs.susfs_enable }}" >> ./ak3.log
-          echo "KPM: ${{ github.event.inputs.kpm_enable }}" >> ./ak3.log
-          echo "LZ4: ${{ github.event.inputs.lz4_enable }}" >> ./ak3.log
-          echo "LZ4KD: ${{ github.event.inputs.lz4kd_enable }}" >> ./ak3.log
-          echo "IPset: ${{ github.event.inputs.better_net }}" >> ./ak3.log
-          echo "BBR&Brutal: ${{ github.event.inputs.bbr_enable }}" >> ./ak3.log
-          echo "Droidspaces: ${{ github.event.inputs.droidspaces_enable }}" >> ./ak3.log
-          echo "SSG: ${{ github.event.inputs.ssg_enable }}" >> ./ak3.log
-          echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}" >> ./ak3.log
-          echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
-          zip -z ../$AK3_NAME < ./ak3.log
+          {
+            echo "Author: $GITHUB_ACTOR"
+            echo "Repo: $GITHUB_REPOSITORY"
+            echo "Branch: $GITHUB_REF_NAME"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Commit: $GITHUB_SHA"
+            echo "Time: $TIME_NOW"
+            echo "Kernel Ver: $FULL_VERSION"
+            echo "KSU Branch: ${KSU_TYPENAME}"
+            echo "KSU Channel: ${{ github.event.inputs.ksu_channel }}"
+            echo "KSU Ver: ${KSUVER}"
+            echo "susfs: ${{ github.event.inputs.susfs_enable }}"
+            echo "KPM: ${{ github.event.inputs.kpm_enable }}"
+            echo "LZ4: ${{ github.event.inputs.lz4_enable }}"
+            echo "LZ4KD: ${{ github.event.inputs.lz4kd_enable }}"
+            echo "IPset: ${{ github.event.inputs.better_net }}"
+            echo "BBR&Brutal: ${{ github.event.inputs.bbr_enable }}"
+            echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}"
+            echo "BBG: ${{ github.event.inputs.baseband_guard }}"
+          } > ./ak3.log
+          zip -z "../${AK3_NAME}" < ./ak3.log
+
+      - name: 准备管理器安装包
+        id: manager_apk
+        if: inputs.ksu_type != 'none'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p manager_artifacts
+          case "${{ github.event.inputs.ksu_type }}" in
+            bakasu)  MGR_REPO="Baka-SU/BakaSU" ;;
+            sukisu)  MGR_REPO="SukiSU-Nova/SukiSU-Nova" ;;
+            ksunext) MGR_REPO="KernelSU-Next/KernelSU-Next" ;;
+            ksu)     MGR_REPO="tiann/KernelSU" ;;
+            finasu)  MGR_REPO="LyraVoid/FinaSU" ;;
+            *)       exit 0 ;;
+          esac
+          # 优先 arm64 安装包，取不到再退回全部 APK
+          if ! gh release download --repo "$MGR_REPO" --pattern '*arm64*.apk' --dir manager_artifacts --clobber 2>/dev/null; then
+            if ! gh release download --repo "$MGR_REPO" --pattern '*.apk' --dir manager_artifacts --clobber; then
+              echo "::warning title=未取到管理器::${MGR_REPO} 没有可下载的 APK 资产，跳过管理器产物"
+              exit 0
+            fi
+          fi
+          ls -la manager_artifacts
+
+      - name: 上传管理器安装包
+        if: steps.manager_apk.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.inputs.ksu_type }}-Manager
+          path: manager_artifacts/*.apk
+          archive: false
+          if-no-files-found: ignore
+
+      - name: 打包 SUSFS 补丁
+        id: susfs_pkg
+        if: inputs.susfs_enable && inputs.ksu_type != 'none'
+        continue-on-error: true
+        run: |
+          cd kernel_workspace
+          if [[ ! -d susfs4ksu/kernel_patches ]]; then
+            echo "::warning title=无SUSFS补丁::补丁目录不存在，跳过"
+            exit 0
+          fi
+          SUSFS_VER=$(grep -rhoE '#define +SUSFS_VERSION +"[^"]+"' susfs4ksu/kernel_patches 2>/dev/null | head -n1 | grep -oE '"[^"]+"' | tr -d '"' || true)
+          [[ -n "$SUSFS_VER" ]] || SUSFS_VER=$(git -C susfs4ksu rev-parse --short HEAD 2>/dev/null || echo unknown)
+          echo "SUSFS_NAME=$SUSFS_VER" >> $GITHUB_ENV
+          rm -f "../susfs-${SUSFS_VER}.zip"
+          zip -qr "../susfs-${SUSFS_VER}.zip" susfs4ksu/kernel_patches
+          ls -la "../susfs-${SUSFS_VER}.zip"
+
+      - name: 上传 SUSFS 补丁
+        if: steps.susfs_pkg.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: susfs-${{ env.SUSFS_NAME }}
+          path: ${{ github.workspace }}/susfs-*.zip
+          archive: false
+          if-no-files-found: ignore
 
       - name: 上传 Ccache 调试日志
         if: always() && inputs.ccache_debug
@@ -732,7 +948,7 @@ jobs:
       - name: 上传 ZIP 工件
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ github.workspace }}/kernel_workspace/AnyKernel*.zip
+          path: ${{ github.workspace }}/kernel_workspace/*-AnyKernel3.zip
           archive: false
 
   release:
@@ -753,34 +969,31 @@ jobs:
 
       - name: 设置环境变量
         run: |
-          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
-            FULL_VERSION=${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-${{ github.event.inputs.kernel_suffix }}
-            echo "FULL_VERSION=$FULL_VERSION" >> $GITHUB_ENV
-            export FULL_VERSION=$FULL_VERSION
-          else
+          SUFFIX=$(printf '%s' "${{ github.event.inputs.kernel_suffix }}" | tr -d '[:space:]' | sed 's/^[-._]*//' | tr -cd 'A-Za-z0-9._+-')
+          if [[ -z "$SUFFIX" ]]; then
             FULL_VERSION=${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-${{ env.KERNEL_NAME }}
-            echo "FULL_VERSION=$FULL_VERSION" >> $GITHUB_ENV
-            export FULL_VERSION=$FULL_VERSION
+          else
+            FULL_VERSION=${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-$SUFFIX
           fi
+          echo "FULL_VERSION=$FULL_VERSION" >> $GITHUB_ENV
           TIME="$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')"
           TIME_FORM="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
           echo "TIME=$TIME" >> $GITHUB_ENV
           echo "TIME_FORM=$TIME_FORM" >> $GITHUB_ENV
           TAG_HEAD="OPPO-OPlus-Realme-build"
           echo "TAG_HEAD=$TAG_HEAD" >> $GITHUB_ENV
-          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
-            KSU_TYPENAME="SukiSU Ultra"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
-            KSU_TYPENAME="BakaSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
-            KSU_TYPENAME="KernelSU Next"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
-            KSU_TYPENAME="KernelSU (Official)"
-          else
-            KSU_TYPENAME="无内置KSU"
-          fi
+          case "${{ github.event.inputs.ksu_type }}" in
+            sukisu)  KSU_TYPENAME="SukiSU Nova" ;;
+            bakasu)  KSU_TYPENAME="BakaSU" ;;
+            ksunext) KSU_TYPENAME="KernelSU Next" ;;
+            ksu)     KSU_TYPENAME="KernelSU (Official)" ;;
+            finasu)  KSU_TYPENAME="FinaSU" ;;
+            *)       KSU_TYPENAME="无内置KSU" ;;
+          esac
           echo "KSU_TYPENAME=$KSU_TYPENAME" >> $GITHUB_ENV
-         
+          KSU_CHANNEL_LABEL="${{ github.event.inputs.ksu_channel }}通道"
+          echo "KSU_CHANNEL_LABEL=$KSU_CHANNEL_LABEL" >> $GITHUB_ENV
+
       - name: 创建发布
         id: create_release
         env:
@@ -803,9 +1016,11 @@ jobs:
           - Re-Kernel支持：${{ github.event.inputs.rekernel_enable }}
           - 内核级基带保护支持：${{ github.event.inputs.baseband_guard }}
           - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
-          - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
+          - SukiSU Nova(杂鱼)管理器下载：[manager-ci](https://codeberg.org/zako_nya/SukiSU/releases/tag/manager-ci)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
           - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
+          - FinaSU管理器下载：[FinaSU](https://github.com/LyraVoid/FinaSU/releases)
+          - 管理器通道：${{ env.KSU_CHANNEL_LABEL }}
           
           ### ⏫️ 更新内容：
           - 更新${{ env.KSU_TYPENAME }}至最新版本（${{ needs.build.outputs.ksuver }}）
@@ -814,7 +1029,7 @@ jobs:
           ### 📋 安装方法 | Installation Guide
           1. 若你的手机已经安装了第三方Recovery（如TWRP)，可下载对应机型的AnyKernel刷机包后进入Recovery模式，通过Recovery刷入刷机包后重启设备；
           2. 若你的手机之前已有 root 权限，可在手机上安装[HorizonKernelFlasher](https://github.com/libxzr/HorizonKernelFlasher/releases)，在HorizonKernelFlasher中刷入AnyKernel刷机包并重启；
-          3. 若你之前已刷入SukiSU Ultra内核，且SukiSU Ultra管理器已更新至最新版本，可在SukiSU Ultra管理器中直接刷入AnyKernel刷机包并重启；
+          3. 若你之前已刷入SukiSU Nova(杂鱼)内核，且SukiSU Nova管理器已更新至最新版本，可在SukiSU Nova管理器中直接刷入AnyKernel刷机包并重启；
           4. 刷入无lz4kd补丁版的内核前若刷入过lz4kd补丁版的内核，为避免出错，请先关闭zram模块；
           5. 由于KernelSU上游更新了元模块功能，最新版KSU管理器（包括除KernelSU Next以外的各分支）需要配合元模块(metamodule)才能正常挂载模块。目前的元模块包括[meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/), [meta magicmount rs](https://github.com/Tools-cx-app/meta-magic_mount/), [hybrid mount](https://github.com/YuzakiKokuban/meta-hybrid_mount)等。若你是第一次使用KSU或刚从旧版KSU管理器升级至新版，请先安装一个元模块，这样其他涉及系统挂载的模块才能正常运行；
           6. KernelPatch Next（即KPN）是一个独立于KSU的KPM实现，可以运行在任意KSU/面具环境中（不适用于Apatch），且不能与(Re)SukiSU内置的kpm功能共同使用，使用前请保证你的内核没有内置的kpm实现/修补。
@@ -826,4 +1041,4 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "${{ env.TAG_HEAD }}-${{ env.FULL_VERSION }}" \
             --notes-file release_notes.md \
-            release_zips/AnyKernel3_*.zip
+            release_zips/*.zip
